@@ -109,6 +109,29 @@ class ChangeTest(Base):
                       "Possibly unnecessary"):
             self.assertIn("(0)", section(out, title), title)
 
+    def test_debug_noise_does_not_hide_serious_signs(self):
+        out = self.facts({"src/a.ts": "console.log(1)\n" * 60, "src/z.test.ts": "it.skip('x', f)\n"})
+        self.assertIn("src/z.test.ts:1 skipped", section(out, "Warning signs in added"))
+
+    def test_removed_export_list(self):
+        make(self.root, {"src/ui.ts": "const A = 1, B = 2\nexport { A, B as Bee }\nexport * from './cart'\n"})
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "ui")
+        out = section(self.facts({"src/ui.ts": "const A = 1, B = 2\nexport { A }\n"}, "--base", "HEAD"), "Removed or changed")
+        self.assertIn("src/ui.ts:2 removed export Bee", out)
+        self.assertIn("src/ui.ts:3 removed export * from './cart'", out)
+        self.assertNotIn("export A", out)
+
+    def test_language_without_known_checks_is_reported(self):
+        out = section(self.facts({"app/Main.kt": "fun main() {}\n", "src/b.ts": "let b\n"}), "Skipped or incomplete")
+        self.assertIn(".kt", out)
+        self.assertNotIn(".ts", out)
+
+    def test_component_in_endpoints_folder_is_not_an_api(self):
+        out = self.facts({"src/endpoints/Card.tsx": "let c\n", "src/api/users.ts": "let u\n"})
+        self.assertIn("[source] src/endpoints/Card.tsx", out)
+        self.assertIn("[API] src/api/users.ts", out)
+
     def test_removed_tests_exports_routes_columns(self):
         out = self.facts({
             "src/cart.ts": "export function total(items, currency) {\n  return items.length\n}\n",
@@ -299,20 +322,29 @@ class JudgeTest(unittest.TestCase):
         for text in ("Ran 0 tests in 0.000s", "4 skipped in 0.1s", "?   shop/cart  [no test files]",
                      "Ran 2 tests in 0.1s\nOK (skipped=2)", "Tests:       4 skipped, 4 total", " Tests  4 skipped (4)",
                      "ok  shop 0.1s [no tests to run]", "tests 4\npass 0\nfail 0\nskipped 4",
-                     "running 1 test\ntest result: ok. 0 passed; 0 failed; 1 ignored", "collected 0 items"):
+                     "running 1 test\ntest result: ok. 0 passed; 0 failed; 1 ignored", "collected 0 items",
+                     "0 examples, 0 failures", "2 examples, 0 failures, 2 pending", "Tests run: 0, Failures: 0, Errors: 0, Skipped: 0",
+                     "Tests run: 2, Failures: 0, Errors: 0, Skipped: 2", "collected 5 items / 5 deselected / 0 selected"):
             self.assertEqual(verify.judge("tests", 0, text)[0], "NO TESTS RAN", text)
 
     def test_real_runner_summaries(self):
         for text in ("Tests:       1 skipped, 3 passed, 4 total", "3 passing (10ms)", "ok  \tshop/cart\t0.2s",
                      "tests 4\npass 4\nfail 0", "test result: ok. 3 passed; 0 failed\nrunning 0 tests",
-                     "Ran 2 tests in 0.1s\nOK", " Tests  12 passed (12)", "=== 5 passed in 0.1s ==="):
+                     "Ran 2 tests in 0.1s\nOK", " Tests  12 passed (12)", "=== 5 passed in 0.1s ===",
+                     "15 examples, 0 failures, 5 pending", "Tests run: 12, Failures: 0, Errors: 0, Skipped: 2",
+                     "Passed!  - Failed:     0, Passed:     5, Skipped:     0, Total:     5", "OK (5 tests, 9 assertions)"):
             result, notes = verify.judge("tests", 0, text)
             self.assertEqual(result, "PASS", text)
             self.assertNotIn("could not tell", str(notes), text)
 
     def test_failures_stay_failures(self):
         self.assertEqual(verify.judge("tests", 1, "1 failed, 3 passed")[0], "FAIL")
+        self.assertEqual(verify.judge("tests", 2, "collected 0 items / 1 error\n=== 1 error in 0.1s ===")[0], "FAIL")
         self.assertEqual(verify.judge("lint", 0, "no tests found")[0], "PASS")
+
+    def test_skipped_files_are_not_counted_as_tests(self):
+        text = " Test Files  2 passed | 1 skipped (3)\n      Tests  9 passed | 3 skipped (12)"
+        self.assertEqual(verify.judge("tests", 0, text), ("PASS", ["3 skipped"]))
 
 
 class DiscoveryTest(Base):
@@ -337,6 +369,12 @@ class DiscoveryTest(Base):
             "build": "tsc", "postbuild": "npm publish", "test:e2e": "playwright test"}))
         for script in ("lint", "test", "build", "test:e2e"):
             self.assertRegex(out, rf"not run by default: npm run {script} ")
+
+    def test_risky_flags(self):
+        for command in ("eslint . --fix", "prettier -w .", "tsc -w", "jest --watchAll", "drizzle-kit push && vitest"):
+            self.assertTrue(verify.RISKY.search(command), command)
+        for command in ("eslint . --fix-dry-run", "jest --watchAll=false", "vitest --watch=false", "tsc -p . && echo -w"):
+            self.assertFalse(verify.RISKY.search(command), command)
 
     def test_risky_script_does_not_run(self):
         make(self.root, self.package({"lint": f"{PY} -c \"open('ran','w')\" --fix"}))

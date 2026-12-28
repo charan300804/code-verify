@@ -270,7 +270,7 @@ def category(path):
         return "dependency"
     if MIGRATION.search(path) or SCHEMA.search(path) or ext(path) == ".sql":
         return "database"
-    if API.search(path) and (ext(path) in CODE or not ext(path) == ".md"):
+    if API.search(path) and ext(path) not in (".md", ".tsx", ".jsx"):
         return "API"
     if ext(path) in CODE:
         return "source"
@@ -293,6 +293,17 @@ def added_signs(change):
             yield f"{change.path}:{number} error swallowed: {text.strip()[:60]}"
 
 
+def exported(lines, suffix):
+    found = named(lines, EXPORTS[suffix])
+    for number, text in lines if suffix in JS else ():
+        # shortcut: one-line lists only, add multi-line ones if they are missed in practice
+        match = re.match(r"\s*export\s+(?:type\s+)?(?:\{([^}]*)\}|(\*.*?);?\s*$)", text)
+        if match:
+            names = [match[2]] if match[2] else [n.split(" as ")[-1].strip() for n in match[1].split(",")]
+            found.update({name: (number, name) for name in names if name})
+    return found
+
+
 def named(lines, pattern):
     """{captured name: (line number, text)} for the lines that match."""
     found = {}
@@ -308,7 +319,7 @@ def removals(changed):
     added_exports, added_routes, added_tests = {}, set(), set()
     for change in changed:
         if ext(change.path) in EXPORTS and not change.is_test:
-            added_exports.update(dict.fromkeys(named(change.added, EXPORTS[ext(change.path)]), change.path))
+            added_exports.update(dict.fromkeys(exported(change.added, ext(change.path)), change.path))
         added_routes |= set(named(change.added, ROUTE))
         added_tests |= set(named(change.added, TEST_CASE))
     for change in changed:
@@ -326,8 +337,8 @@ def removals(changed):
                 yield f"{change.path}: {lost} fewer assertion{'s' if lost > 1 else ''}"
             continue
         if suffix in EXPORTS:
-            here = named(change.added, EXPORTS[suffix])
-            for name, (number, text) in named(change.removed, EXPORTS[suffix]).items():
+            here = exported(change.added, suffix)
+            for name, (number, text) in exported(change.removed, suffix).items():
                 if name in here:
                     if here[name][1] != text:
                         yield f"{path}:{number} changed export {name}: check its callers"
@@ -431,7 +442,7 @@ class Check:
 SCRIPT_KINDS = {"test": "tests", "test:unit": "tests", "unit": "tests", "lint": "lint", "typecheck": "types",
                 "type-check": "types", "check-types": "types", "types": "types", "tsc": "types", "build": "build"}
 RISKY = re.compile(
-    r"--fix\b|--write\b|--watch(?!=false)|\bdeploy|\bpublish\b|\bmigrate\b|\bdb[: ]\w+|\breset\b|\bcap sync\b|\bgit (?:push|commit)\b|"
+    r"--fix\b(?!-dry-run)|--write\b|--watch(?:All)?\b(?!=false)|\b(?:prettier|tsc)\b[^;&|]*\s-w\b|\bdrizzle-kit (?:push|migrate|drop)\b|\bdeploy|\bpublish\b|\bmigrate\b|\bdb[: ]\w+|\breset\b|\bcap sync\b|\bgit (?:push|commit)\b|"
     r"\b(?:npm|pnpm|yarn|bun) (?:i|ci|install|add)\b|\bdocker\b|\bcurl\b|\bssh\b", re.I)
 
 
@@ -550,10 +561,13 @@ def discover(root, files, warn):
 NO_TESTS = re.compile(
     r"no tests? (?:files? )?(?:were )?(?:found|ran|run|collected)|\bno test files\b|\bran 0 tests\b|\b0 passing\b|collected 0 items|"
     r"\btests:?\s+0 total\b|\brunning 0 tests\b|\b0 passed\b|\btests 0\b|"
-    r"\bno tests to run\b", re.I)
+    r"\bno tests to run\b|\b0 selected\b|\b0 examples\b|\b(\d+) examples,.*\b\1 pending|\btests run: (\d+),.*\bskipped: \2\b", re.I)
 SOME_TESTS = re.compile(
     r"\b[1-9]\d* (?:tests? )?(?:passed|passing|pass|failed|failing)\b|\bran [1-9]\d* tests?\b|"
-    r"\b(?:pass|fail)(?:ed)? [1-9]|^ok\s(?!.*no tests to run)", re.I | re.M)
+    r"\b(?:pass|fail)(?:ed)?:? +[1-9]|^ok\s(?!.*no tests to run)|\bOK \([1-9]\d* tests?\b|"
+    r"\b(?!(\d+) examples?,.*\b\1 pending)[1-9]\d* examples?,|\btests run: (?!(\d+),.*\bskipped: \2\b)[1-9]", re.I | re.M)
+TEST_FILE_COUNT = re.compile(r"^\s*Test (?:Files|Suites):? .*$", re.M)  # vitest and jest also count files
+ERRORS = re.compile(r"\b[1-9]\d* errors?\b")
 SKIPPED = re.compile(r"\b([1-9]\d*) (?:skipped|ignored|todo)\b|\bskipped[= ]([1-9]\d*)", re.I)
 NOT_STARTED = re.compile(r"is not recognized as an internal or external command|: command not found|No module named (?:pytest|ruff|mypy|flake8)\b")
 
@@ -620,10 +634,10 @@ def judge(kind, code, text):
     """(result, notes) for a check that ran to the end. Exit code 0 is not a pass when no test ran."""
     result, notes = "FAIL" if code else "PASS", []
     if kind == "tests":
-        skipped = sum(int(a or b) for a, b in SKIPPED.findall(text))
+        skipped = sum(int(a or b) for a, b in SKIPPED.findall(TEST_FILE_COUNT.sub("", text)))
         unit = re.search(r"\bRan (\d+) tests?\b", text)
         some = SOME_TESTS.search(text) and not (unit and skipped and int(unit[1]) == skipped)
-        if not some and (NO_TESTS.search(text) or skipped):
+        if not some and (NO_TESTS.search(text) or skipped) and not (code and ERRORS.search(text)):
             result = "NO TESTS RAN"
         elif not some and result == "PASS":
             notes.append("could not tell how many tests ran: read the log")
@@ -696,7 +710,8 @@ def describe(root, base, reason, files, checks, warn):
     names = {"A": "new", "D": "deleted", "R": "renamed", "M": "edited"}
     section("Changed files", (f"[{category(c.path)}] {c.path} ({names.get(c.status, c.status)}, "
                               f"+{len(c.added)} -{len(c.removed)})" for c in changed), 80)
-    section("Warning signs in added lines", (s for c in changed for s in added_signs(c)), 50)
+    section("Warning signs in added lines", sorted(
+        (s for c in changed for s in added_signs(c)), key=lambda s: " debug output: " in s), 50)  # noisiest last
     section("Removed or changed for callers and tests (old line numbers)", removals(changed), 50)
     section("Compatibility", compatibility(changed, files), 30)
     section("Coverage gaps (matched by file name only)", coverage_gaps(changed, files), 30)
@@ -704,6 +719,9 @@ def describe(root, base, reason, files, checks, warn):
     section("Checks available (nothing has been run yet)", (
         f"{'not run by default: ' if c.reason else c.kind + ': '}{c} [{c.source}]"
         + (f" because {c.reason}" if c.reason else "") + (f" BLOCKED: {c.blocked}" if c.blocked else "") for c in checks))
+    unknown = sorted({ext(c.path) for c in changed if c.status != "D"} & CODE - JS - {".py", ".go", ".rs"})
+    if unknown:
+        warn.append(f"no checks are known for {', '.join(unknown)} files: find the project's own command and run it with --cmd")
     section("Skipped or incomplete", warn, 25)
 
 

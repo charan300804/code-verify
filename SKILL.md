@@ -27,7 +27,7 @@ List the acceptance criteria from the request, one line each, each something you
 python <this skill's folder>/scripts/verify.py <repo> [--base <branch or commit>]
 ```
 
-It lists changed files, warning signs, removed exports, routes, tests and columns, compatibility risks, coverage gaps, needless changes and the checks available. This step runs no project code. Read its last section: it says what it could not see.
+It lists changed files, warning signs, removed exports, routes, tests and columns, compatibility risks, coverage gaps, needless changes and the checks available. This step runs no project code. Read its last section: it says what it could not see. If a list was cut ("more not shown"), run it again on a subfolder to see the rest.
 
 Then read the whole diff yourself, and enough code around each change to judge it. The script's findings are leads; confirm each before reporting it.
 
